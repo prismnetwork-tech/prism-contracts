@@ -1,0 +1,28 @@
+name: Contract defect
+description: Report reproducible incorrect behavior without exposing a vulnerability.
+title: "[bug] "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: Security defects must use private vulnerability reporting.
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Observed behavior
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal local reproduction
+      description: Use a local chain and test accounts only.
+    validations:
+      required: true

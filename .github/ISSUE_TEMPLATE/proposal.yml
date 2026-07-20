@@ -1,0 +1,24 @@
+name: Contract proposal
+description: Propose a versioned contract or economic change.
+title: "[proposal] "
+labels:
+  - proposal
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+    validations:
+      required: true
+  - type: textarea
+    id: design
+    attributes:
+      label: Proposed design
+    validations:
+      required: true
+  - type: textarea
+    id: security
+    attributes:
+      label: Security, economic and migration impact
+    validations:
+      required: true
