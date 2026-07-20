@@ -1,6 +1,7 @@
 # Prism Contracts
 
 [![Validate](https://github.com/prismnetwork-tech/prism-contracts/actions/workflows/validate.yml/badge.svg)](https://github.com/prismnetwork-tech/prism-contracts/actions/workflows/validate.yml)
+[![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/prismnetwork-tech/prism-contracts/badge)](https://securityscorecards.dev/viewer/?uri=github.com/prismnetwork-tech/prism-contracts)
 [![License](https://img.shields.io/badge/license-Apache--2.0-ccff00)](LICENSE)
 
 Non-upgradeable USDG bonding and metered GPU lease contracts for Prism Network.
