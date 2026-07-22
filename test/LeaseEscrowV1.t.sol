@@ -80,9 +80,11 @@ contract LeaseEscrowV1Test {
         _registerNode();
     }
 
-    function testBondTracksTwentyFourHoursOfGrossRate() public view {
-        require(registry.requiredBond(1_000) == 100_000_000, "minimum bond should apply");
-        require(registry.requiredBond(2_000) == 172_800_000, "daily rate should apply");
+    function testRequiredBondIsFlatMinimum() public view {
+        require(registry.requiredBond(1_000) == 1_000_000, "flat minimum applies");
+        require(
+            registry.requiredBond(type(uint128).max) == 1_000_000, "bond does not scale with rate"
+        );
     }
 
     function testEscrowReservesNodeAndStartsOnlyThroughGateway() public {
@@ -200,7 +202,7 @@ contract LeaseEscrowV1Test {
         require(!registered, "registration accepted an invalid device binding");
     }
 
-    function testNodeRegistrationRejectsBondOutsideStorageRange() public {
+    function testNodeRegistrationAcceptsExtremeRateUnderFlatBond() public {
         bytes32 nodeId = keccak256("unbounded-rate-device");
         bytes32 metadataHash = keccak256("unbounded-rate-offer");
         uint128 rate = type(uint128).max;
@@ -232,7 +234,8 @@ contract LeaseEscrowV1Test {
                     )
                 )
             );
-        require(!registered, "registration truncated required bond");
+        require(registered, "flat bond should accept any rate");
+        require(registry.getNode(nodeId).bond == 1_000_000, "bond should equal flat minimum");
     }
 
     function testRetiredNodeCanWithdrawItsEntireBond() public {
