@@ -109,6 +109,33 @@ contract LeaseLifecycleHandler {
             catch { }
     }
 
+    function forceClose() external {
+        uint256 leaseId = escrow.leaseCount();
+        if (leaseId == 0) return;
+        LeaseEscrowV1.Lease memory lease = escrow.getLease(leaseId);
+        if (lease.status != LeaseEscrowV1.LeaseStatus.Active || lease.accessEndedAt != 0) return;
+        VM.warp(uint256(lease.accessStartedAt) + lease.duration + 1);
+        try escrow.forceClose(leaseId) { } catch { }
+    }
+
+    function expireSettlement() external {
+        uint256 leaseId = escrow.leaseCount();
+        if (leaseId == 0) return;
+        LeaseEscrowV1.Lease memory lease = escrow.getLease(leaseId);
+        if (lease.status != LeaseEscrowV1.LeaseStatus.Active || lease.accessEndedAt == 0) return;
+        VM.warp(uint256(lease.accessEndedAt) + escrow.SETTLEMENT_TIMEOUT() + 1);
+        try escrow.expireSettlement(leaseId, keccak256("no receipt")) { } catch { }
+    }
+
+    function expireDispute() external {
+        uint256 leaseId = escrow.leaseCount();
+        if (leaseId == 0) return;
+        LeaseEscrowV1.Lease memory lease = escrow.getLease(leaseId);
+        if (lease.status != LeaseEscrowV1.LeaseStatus.Disputed) return;
+        VM.warp(uint256(lease.proposedAt) + escrow.DISPUTE_TIMEOUT() + 1);
+        try escrow.expireDispute(leaseId) { } catch { }
+    }
+
     function dispute() external {
         uint256 leaseId = escrow.leaseCount();
         if (leaseId == 0) return;
@@ -173,7 +200,7 @@ contract LeaseEscrowInvariantTest {
         provider = VM.addr(PROVIDER_KEY);
         treasury = address(0xCAFE);
         usd = new InvariantUsd();
-        registry = new NodeRegistryV1(usd, treasury);
+        registry = new NodeRegistryV1(usd, treasury, address(this));
         handler = new LeaseLifecycleHandler();
         escrow = new LeaseEscrowV1(
             usd,
@@ -186,7 +213,7 @@ contract LeaseEscrowInvariantTest {
             address(handler)
         );
         handler.configure(usd, escrow, NODE_ID);
-        registry.setEscrow(address(escrow));
+        registry.setEscrow(address(escrow), true);
         escrow.unpause();
 
         usd.mint(address(handler), 1_000_000_000);

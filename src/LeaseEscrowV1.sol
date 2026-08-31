@@ -14,6 +14,9 @@ contract LeaseEscrowV1 {
     uint32 public constant MAX_DURATION = 6 hours;
     uint32 public constant PROVISION_TIMEOUT = 10 minutes;
     uint32 public constant DISPUTE_WINDOW = 5 minutes;
+    uint32 public constant SETTLEMENT_TIMEOUT = 24 hours;
+    uint32 public constant DISPUTE_TIMEOUT = 3 days;
+    uint64 public constant MAX_PAUSE = 7 days;
     uint16 public constant PLATFORM_FEE_BPS = 1_000;
     uint16 public constant BPS_DENOMINATOR = 10_000;
     uint16 public constant MAX_ACTIVE_LEASES = 250;
@@ -67,7 +70,6 @@ contract LeaseEscrowV1 {
     error NotRenter();
     error NotPaused();
     error SettlementTooEarly();
-    error Unauthorized();
     error UsageExceeded();
     error Reentrancy();
     error ReferenceUsed();
@@ -97,18 +99,24 @@ contract LeaseEscrowV1 {
     event LeaseRefunded(uint256 indexed leaseId, uint256 refunded, bytes32 reasonHash);
     event AttestorSet(address indexed attestor);
     event GatewaySet(address indexed gateway);
-    event Paused(address indexed admin);
+    event TreasurySet(address indexed treasury);
+    event EmergencyAdminSet(address indexed emergencyAdmin);
+    event DisputeResolverSet(address indexed disputeResolver);
+    event AdminTransferStarted(address indexed currentAdmin, address indexed pendingAdmin);
+    event AdminTransferred(address indexed previousAdmin, address indexed newAdmin);
+    event Paused(address indexed emergencyAdmin, uint64 pausedUntil);
     event Unpaused(address indexed admin);
 
     IERC20 public immutable usd;
     NodeRegistryV1 public immutable nodeRegistry;
-    address public immutable admin;
+    address public admin;
+    address public pendingAdmin;
     address public gateway;
     address public attestor;
-    address public immutable treasury;
-    address public immutable emergencyAdmin;
-    address public immutable disputeResolver;
-    bool public paused;
+    address public treasury;
+    address public emergencyAdmin;
+    address public disputeResolver;
+    uint64 public pausedUntil;
     uint256 public leaseCount;
     uint16 public activeLeaseCount;
     uint256 private unlocked = 1;
@@ -139,11 +147,12 @@ contract LeaseEscrowV1 {
         treasury = treasury_;
         emergencyAdmin = emergencyAdmin_;
         disputeResolver = disputeResolver_;
-        paused = true;
+        // An emergency pause expires on its own; the launch pause holds until the admin lifts it.
+        pausedUntil = type(uint64).max;
     }
 
     modifier whenNotPaused() {
-        if (paused) revert AlreadyPaused();
+        if (paused()) revert AlreadyPaused();
         _;
     }
 
@@ -258,14 +267,11 @@ contract LeaseEscrowV1 {
         _refund(leaseId, lease, reasonHash);
     }
 
+    // Anyone may close an expired access window: it stamps the end at the last billable second,
+    // so a silent gateway cannot hold a node and a deposit open forever.
     function forceClose(uint256 leaseId) external {
         Lease storage lease = _lease(leaseId);
-        if (
-            lease.renter != msg.sender || lease.status != LeaseStatus.Active
-                || lease.accessEndedAt != 0
-        ) {
-            revert Unauthorized();
-        }
+        if (lease.status != LeaseStatus.Active || lease.accessEndedAt != 0) revert InvalidState();
         if (block.timestamp <= lease.accessStartedAt + lease.duration) revert SettlementTooEarly();
         lease.accessEndedAt = lease.accessStartedAt + lease.duration;
         emit LeaseAccessClosed(leaseId, lease.accessEndedAt);
@@ -324,11 +330,27 @@ contract LeaseEscrowV1 {
         Lease storage lease = _lease(leaseId);
         if (
             lease.status != LeaseStatus.SettlementProposed
-                || block.timestamp < lease.proposedAt + DISPUTE_WINDOW
+                // The renter owns the whole window, so settlement only opens once it
+                // has passed. Sharing the boundary let a last-second dispute lose an
+                // ordering race to finalize inside the same block.
+                || block.timestamp <= lease.proposedAt + DISPUTE_WINDOW
         ) {
             revert SettlementTooEarly();
         }
         _settle(leaseId, lease, lease.proposedUsageSeconds, lease.receiptHash);
+    }
+
+    // No receipt, no charge: an attestor that never signs loses the platform its fee and the
+    // provider its revenue rather than stranding the renter's deposit.
+    function expireSettlement(uint256 leaseId, bytes32 reasonHash) external nonReentrant {
+        Lease storage lease = _lease(leaseId);
+        if (
+            lease.status != LeaseStatus.Active || lease.accessEndedAt == 0
+                || block.timestamp <= lease.accessEndedAt + SETTLEMENT_TIMEOUT
+        ) {
+            revert InvalidState();
+        }
+        _refund(leaseId, lease, reasonHash);
     }
 
     function resolveDispute(uint256 leaseId, uint64 usageSeconds, bytes32 receiptHash)
@@ -348,28 +370,34 @@ contract LeaseEscrowV1 {
         _settle(leaseId, lease, usageSeconds, receiptHash);
     }
 
-    function adminClose(uint256 leaseId, bytes32 reasonHash)
-        external
-        onlyEmergencyAdmin
-        nonReentrant
-    {
+    // A resolver that never answers cannot hold the deposit hostage: the attestor-signed
+    // proposal the renter contested stands, so disputing costs the renter nothing but time.
+    function expireDispute(uint256 leaseId) external nonReentrant {
         Lease storage lease = _lease(leaseId);
-        LeaseStatus status = lease.status;
-        if (status == LeaseStatus.Finalized || status == LeaseStatus.Refunded) {
+        if (
+            lease.status != LeaseStatus.Disputed
+                || block.timestamp <= lease.proposedAt + DISPUTE_TIMEOUT
+        ) {
             revert InvalidState();
         }
-        _refund(leaseId, lease, reasonHash);
+        _settle(leaseId, lease, lease.proposedUsageSeconds, lease.receiptHash);
     }
 
     function pause() external onlyEmergencyAdmin {
-        if (paused) revert AlreadyPaused();
-        paused = true;
-        emit Paused(msg.sender);
+        if (paused()) revert AlreadyPaused();
+        uint64 until = uint64(block.timestamp) + MAX_PAUSE;
+        pausedUntil = until;
+        emit Paused(msg.sender, until);
     }
 
-    function unpause() external onlyAdmin {
-        if (!paused) revert NotPaused();
-        paused = false;
+    // Restoring service takes nothing from anyone, unlike the setters below that
+    // change who the escrow trusts, so it does not wait out the delay. Leaving it
+    // admin-only made every pause a guaranteed outage of at least the timelock
+    // delay, including a pause raised in error.
+    function unpause() external {
+        if (msg.sender != admin && msg.sender != emergencyAdmin) revert NotAdmin();
+        if (!paused()) revert NotPaused();
+        pausedUntil = 0;
         emit Unpaused(msg.sender);
     }
 
@@ -383,6 +411,43 @@ contract LeaseEscrowV1 {
         if (attestor_ == address(0)) revert InvalidAddress();
         attestor = attestor_;
         emit AttestorSet(attestor_);
+    }
+
+    function setTreasury(address treasury_) external onlyAdmin {
+        if (treasury_ == address(0)) revert InvalidAddress();
+        treasury = treasury_;
+        emit TreasurySet(treasury_);
+    }
+
+    function setEmergencyAdmin(address emergencyAdmin_) external onlyAdmin {
+        if (emergencyAdmin_ == address(0)) revert InvalidAddress();
+        emergencyAdmin = emergencyAdmin_;
+        emit EmergencyAdminSet(emergencyAdmin_);
+    }
+
+    function setDisputeResolver(address disputeResolver_) external onlyAdmin {
+        if (disputeResolver_ == address(0)) revert InvalidAddress();
+        disputeResolver = disputeResolver_;
+        emit DisputeResolverSet(disputeResolver_);
+    }
+
+    // Routine administration must stay behind a delay, so the escrow follows a contract only,
+    // and only once that contract has accepted the role.
+    function setAdmin(address admin_) external onlyAdmin {
+        if (admin_.code.length == 0) revert InvalidAddress();
+        pendingAdmin = admin_;
+        emit AdminTransferStarted(admin, admin_);
+    }
+
+    function acceptAdmin() external {
+        if (msg.sender != pendingAdmin) revert NotAdmin();
+        emit AdminTransferred(admin, msg.sender);
+        admin = msg.sender;
+        pendingAdmin = address(0);
+    }
+
+    function paused() public view returns (bool) {
+        return block.timestamp < pausedUntil;
     }
 
     function getLease(uint256 leaseId) external view returns (Lease memory) {

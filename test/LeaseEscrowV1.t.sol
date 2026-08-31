@@ -50,15 +50,21 @@ contract LeaseEscrowV1Test {
     MockUsd private usd;
     NodeRegistryV1 private registry;
     LeaseEscrowV1 private escrow;
+    AdminTimelockV1 private splitTimelock;
+    LeaseEscrowV1 private splitEscrow;
     bytes32 private constant NODE_ID = keccak256("device");
+    bytes32 private constant SPLIT_NODE_ID = keccak256("split-device");
     uint256 private constant ATTESTOR_KEY = 0xA11CE;
     uint256 private constant PROVIDER_KEY = 0xBEEF;
     address private immutable PROVIDER = VM.addr(PROVIDER_KEY);
     address private constant TREASURY = address(0xCAFE);
+    address private constant EMERGENCY = address(0xE111);
+    address private constant RESOLVER = address(0x9E50);
+    address private constant OUTSIDER = address(0xD00D);
 
     function setUp() public {
         usd = new MockUsd();
-        registry = new NodeRegistryV1(usd, address(this));
+        registry = new NodeRegistryV1(usd, address(this), address(this));
         escrow = new LeaseEscrowV1(
             usd,
             registry,
@@ -69,7 +75,7 @@ contract LeaseEscrowV1Test {
             address(this),
             address(this)
         );
-        registry.setEscrow(address(escrow));
+        registry.setEscrow(address(escrow), true);
         escrow.unpause();
         usd.mint(address(this), 1_000_000_000);
         usd.mint(PROVIDER, 1_000_000_000);
@@ -77,7 +83,7 @@ contract LeaseEscrowV1Test {
         usd.approve(address(escrow), type(uint256).max);
         VM.prank(PROVIDER);
         usd.approve(address(registry), type(uint256).max);
-        _registerNode();
+        _register(registry, NODE_ID);
     }
 
     function testRequiredBondIsFlatMinimum() public view {
@@ -159,7 +165,7 @@ contract LeaseEscrowV1Test {
         escrow.closeAccess(leaseId);
 
         bytes32 receiptHash = keccak256("receipt");
-        _propose(leaseId, 600, receiptHash);
+        _propose(escrow, leaseId, 600, receiptHash);
         VM.warp(block.timestamp + 24 hours);
         escrow.finalize(leaseId);
 
@@ -180,7 +186,7 @@ contract LeaseEscrowV1Test {
         escrow.startAccess(leaseId);
         VM.warp(block.timestamp + 60);
         escrow.closeAccess(leaseId);
-        _propose(leaseId, 60, keccak256("disputed receipt"));
+        _propose(escrow, leaseId, 60, keccak256("disputed receipt"));
         escrow.dispute(leaseId);
         VM.warp(block.timestamp + 24 hours);
         (bool finalized,) = address(escrow).call(abi.encodeCall(escrow.finalize, (leaseId)));
@@ -282,7 +288,7 @@ contract LeaseEscrowV1Test {
         escrow.startAccess(leaseId);
         VM.warp(block.timestamp + usage);
         escrow.closeAccess(leaseId);
-        _propose(leaseId, usage, keccak256(abi.encode(duration, usage)));
+        _propose(escrow, leaseId, usage, keccak256(abi.encode(duration, usage)));
         VM.warp(block.timestamp + 24 hours);
         escrow.finalize(leaseId);
 
@@ -294,16 +300,175 @@ contract LeaseEscrowV1Test {
         require(usd.balanceOf(address(escrow)) == 0, "escrow retained a terminal balance");
     }
 
-    function _propose(uint256 leaseId, uint64 usageSeconds, bytes32 receiptHash) private {
-        LeaseEscrowV1.Lease memory lease = escrow.getLease(leaseId);
+    function testEmergencyRoleCannotTouchRoutineConfiguration() public {
+        _deploySplitEscrow();
+
+        VM.startPrank(EMERGENCY);
+        (bool gatewayRotated,) =
+            address(splitEscrow).call(abi.encodeCall(splitEscrow.setGateway, (EMERGENCY)));
+        (bool attestorRotated,) =
+            address(splitEscrow).call(abi.encodeCall(splitEscrow.setAttestor, (EMERGENCY)));
+        splitEscrow.pause();
+        (bool resumed,) = address(splitEscrow).call(abi.encodeCall(splitEscrow.unpause, ()));
+        VM.stopPrank();
+
+        require(!gatewayRotated, "the emergency role rotated the gateway");
+        require(!attestorRotated, "the emergency role rotated the attestor");
+        // Resuming is deliberately its own case: it restores service and takes
+        // nothing from anyone, so it does not wait out the delay the setters do.
+        require(resumed, "the emergency role could not resume the market");
+        require(!splitEscrow.paused(), "the market did not resume");
+    }
+
+    function testOnlyTheDisputeResolverCanSettleADispute() public {
+        _deploySplitEscrow();
+        uint256 leaseId = splitEscrow.createLease(SPLIT_NODE_ID, 600, keccak256("split dispute"));
+        splitEscrow.startAccess(leaseId);
+        VM.warp(block.timestamp + 600);
+        splitEscrow.closeAccess(leaseId);
+        _propose(splitEscrow, leaseId, 600, keccak256("contested receipt"));
+        splitEscrow.dispute(leaseId);
+        bytes memory resolveData =
+            abi.encodeCall(splitEscrow.resolveDispute, (leaseId, 600, keccak256("resolved")));
+
+        VM.prank(address(splitTimelock));
+        (bool byAdmin,) = address(splitEscrow).call(resolveData);
+        require(!byAdmin, "the timelocked admin resolved a dispute");
+        VM.prank(EMERGENCY);
+        (bool byEmergency,) = address(splitEscrow).call(resolveData);
+        require(!byEmergency, "the emergency role resolved a dispute");
+
+        VM.prank(RESOLVER);
+        splitEscrow.resolveDispute(leaseId, 600, keccak256("resolved"));
+        require(
+            splitEscrow.getLease(leaseId).status == LeaseEscrowV1.LeaseStatus.Finalized,
+            "the dispute resolver could not settle"
+        );
+        require(usd.balanceOf(TREASURY) == 180_000, "the resolved settlement skipped the fee");
+    }
+
+    // The emergency role stops the market taking new leases and reaches nothing else: money
+    // already earned under an attestor-signed settlement still moves.
+    function testEmergencyRoleCannotVoidAnAttestedSettlement() public {
+        _deploySplitEscrow();
+        uint256 renterBefore = usd.balanceOf(address(this));
+        uint256 providerBefore = usd.balanceOf(PROVIDER);
+        uint256 leaseId = splitEscrow.createLease(SPLIT_NODE_ID, 3_600, keccak256("split quote"));
+        splitEscrow.startAccess(leaseId);
+        VM.warp(block.timestamp + 3_600);
+        splitEscrow.closeAccess(leaseId);
+        _propose(splitEscrow, leaseId, 3_600, keccak256("delivered"));
+
+        VM.prank(EMERGENCY);
+        splitEscrow.pause();
+        VM.warp(block.timestamp + splitEscrow.DISPUTE_WINDOW() + 1);
+        splitEscrow.finalize(leaseId);
+
+        require(usd.balanceOf(PROVIDER) == providerBefore + 9_720_000, "the provider was not paid");
+        require(usd.balanceOf(TREASURY) == 1_080_000, "the protocol fee was skipped");
+        require(
+            usd.balanceOf(address(this)) == renterBefore - 10_800_000, "the renter was refunded"
+        );
+    }
+
+    // A halt is an incident window, not a veto: it lapses on its own and the timelock can take
+    // the key away for good.
+    function testEmergencyPauseExpiresAndTheKeyCanBeRotated() public {
+        _deploySplitEscrow();
+        VM.prank(EMERGENCY);
+        splitEscrow.pause();
+        (bool created,) = address(splitEscrow)
+            .call(
+                abi.encodeCall(splitEscrow.createLease, (SPLIT_NODE_ID, 60, keccak256("blocked")))
+            );
+        require(!created, "the escrow accepted a lease while paused");
+
+        VM.warp(block.timestamp + splitEscrow.MAX_PAUSE());
+        require(!splitEscrow.paused(), "the halt outlived its window");
+        splitEscrow.createLease(SPLIT_NODE_ID, 60, keccak256("after the window"));
+
+        _throughTimelock(
+            address(splitEscrow),
+            abi.encodeCall(splitEscrow.setEmergencyAdmin, (RESOLVER)),
+            keccak256("rotate the emergency key")
+        );
+        VM.prank(EMERGENCY);
+        (bool halted,) = address(splitEscrow).call(abi.encodeCall(splitEscrow.pause, ()));
+        require(!halted, "the rotated key still halted the market");
+    }
+
+    // Gateway silent, attestor silent: the deposit and the node come back without a key.
+    function testSilentPlatformReleasesTheDepositAndTheNode() public {
+        uint256 renterBefore = usd.balanceOf(address(this));
+        uint256 leaseId = _createLease(600);
+        escrow.startAccess(leaseId);
+
+        VM.warp(block.timestamp + 601);
+        VM.prank(OUTSIDER);
+        escrow.forceClose(leaseId);
+        require(escrow.getLease(leaseId).accessEndedAt != 0, "the access window stayed open");
+
+        VM.warp(block.timestamp + escrow.SETTLEMENT_TIMEOUT() + 1);
+        VM.prank(OUTSIDER);
+        escrow.expireSettlement(leaseId, keccak256("no receipt"));
+
+        require(
+            escrow.getLease(leaseId).status == LeaseEscrowV1.LeaseStatus.Refunded,
+            "the lease never reached a terminal state"
+        );
+        require(usd.balanceOf(address(this)) == renterBefore, "the deposit was not returned");
+        require(registry.getNode(NODE_ID).activeLeaseId == 0, "the node stayed reserved");
+
+        uint128 bonded = registry.getNode(NODE_ID).bond;
+        VM.startPrank(PROVIDER);
+        registry.retire(NODE_ID);
+        registry.withdrawBond(NODE_ID, bonded);
+        VM.stopPrank();
+        require(registry.getNode(NODE_ID).bond == 0, "the provider could not recover its bond");
+    }
+
+    // A resolver that never answers cannot strand the deposit; the contested proposal stands.
+    function testUnresolvedDisputeSettlesOnTheSignedProposal() public {
+        _deploySplitEscrow();
+        uint256 providerBefore = usd.balanceOf(PROVIDER);
+        uint256 leaseId = splitEscrow.createLease(SPLIT_NODE_ID, 600, keccak256("split dispute"));
+        splitEscrow.startAccess(leaseId);
+        VM.warp(block.timestamp + 600);
+        splitEscrow.closeAccess(leaseId);
+        _propose(splitEscrow, leaseId, 600, keccak256("contested receipt"));
+        splitEscrow.dispute(leaseId);
+
+        (bool early,) =
+            address(splitEscrow).call(abi.encodeCall(splitEscrow.expireDispute, (leaseId)));
+        require(!early, "an open dispute settled inside the resolution window");
+
+        VM.warp(block.timestamp + splitEscrow.DISPUTE_TIMEOUT() + 1);
+        VM.prank(OUTSIDER);
+        splitEscrow.expireDispute(leaseId);
+
+        require(
+            splitEscrow.getLease(leaseId).status == LeaseEscrowV1.LeaseStatus.Finalized,
+            "the dispute never settled"
+        );
+        require(usd.balanceOf(PROVIDER) == providerBefore + 1_620_000, "the provider was not paid");
+        require(usd.balanceOf(TREASURY) == 180_000, "the protocol fee was skipped");
+    }
+
+    function _propose(
+        LeaseEscrowV1 target,
+        uint256 leaseId,
+        uint64 usageSeconds,
+        bytes32 receiptHash
+    ) private {
+        LeaseEscrowV1.Lease memory lease = target.getLease(leaseId);
         uint256 deadline = block.timestamp + 1 hours;
         bytes32 digest = keccak256(
             abi.encodePacked(
                 "\x19\x01",
-                escrow.domainSeparator(),
+                target.domainSeparator(),
                 keccak256(
                     abi.encode(
-                        escrow.SETTLEMENT_TYPEHASH(),
+                        target.SETTLEMENT_TYPEHASH(),
                         leaseId,
                         usageSeconds,
                         receiptHash,
@@ -314,7 +479,7 @@ contract LeaseEscrowV1Test {
             )
         );
         (uint8 v, bytes32 r, bytes32 s) = VM.sign(ATTESTOR_KEY, digest);
-        escrow.proposeSettlement(
+        target.proposeSettlement(
             leaseId, usageSeconds, receiptHash, deadline, abi.encodePacked(r, s, v)
         );
     }
@@ -324,6 +489,109 @@ contract LeaseEscrowV1Test {
             NODE_ID, duration, keccak256(abi.encode("quote", escrow.leaseCount() + 1))
         );
     }
+
+    function _register(NodeRegistryV1 target, bytes32 nodeId) private {
+        bytes32 metadataHash = keccak256("offer");
+        uint256 deadline = block.timestamp + 1 hours;
+        bytes32 digest = target.enrollmentDigest(
+            nodeId,
+            nodeId,
+            PROVIDER,
+            PROVIDER,
+            3_000,
+            metadataHash,
+            target.enrollmentNonces(PROVIDER),
+            deadline
+        );
+        (uint8 v, bytes32 r, bytes32 s) = VM.sign(PROVIDER_KEY, digest);
+        VM.prank(PROVIDER);
+        target.register(
+            nodeId, nodeId, PROVIDER, 3_000, metadataHash, deadline, abi.encodePacked(r, s, v)
+        );
+    }
+
+    // The deployment script keeps routine administration behind the timelock and hands the
+    // emergency levers to a different address; only a split topology can exercise that boundary.
+    function _deploySplitEscrow() private {
+        NodeRegistryV1 splitRegistry = new NodeRegistryV1(usd, TREASURY, EMERGENCY);
+        splitTimelock = new AdminTimelockV1(address(this));
+        splitEscrow = new LeaseEscrowV1(
+            usd,
+            splitRegistry,
+            address(splitTimelock),
+            address(this),
+            VM.addr(ATTESTOR_KEY),
+            TREASURY,
+            EMERGENCY,
+            RESOLVER
+        );
+        splitRegistry.setEscrow(address(splitEscrow), true);
+        splitRegistry.transferOwnership(address(splitTimelock));
+        _resume(splitEscrow, keccak256("open the market"));
+
+        usd.approve(address(splitEscrow), type(uint256).max);
+        VM.prank(PROVIDER);
+        usd.approve(address(splitRegistry), type(uint256).max);
+        _register(splitRegistry, SPLIT_NODE_ID);
+    }
+
+    function _resume(LeaseEscrowV1 target, bytes32 salt) private {
+        _throughTimelock(address(target), abi.encodeCall(target.unpause, ()), salt);
+    }
+
+    function _throughTimelock(address target, bytes memory data, bytes32 salt) private {
+        splitTimelock.schedule(target, 0, data, salt);
+        VM.warp(block.timestamp + splitTimelock.MIN_DELAY());
+        splitTimelock.execute(target, 0, data, salt);
+    }
+
+    // A pause raised in error must not cost a full timelock delay of downtime.
+    function testTimelockCanAlsoStillResume() public {
+        _deploySplitEscrow();
+
+        VM.prank(EMERGENCY);
+        splitEscrow.pause();
+        require(splitEscrow.paused(), "pause did not take");
+
+        VM.prank(address(splitTimelock));
+        splitEscrow.unpause();
+        require(!splitEscrow.paused(), "the timelock could not resume the market");
+    }
+
+    function testStrangerStillCannotResume() public {
+        _deploySplitEscrow();
+
+        VM.prank(EMERGENCY);
+        splitEscrow.pause();
+
+        VM.prank(address(0xBEEF));
+        (bool ok,) = address(splitEscrow).call(abi.encodeCall(splitEscrow.unpause, ()));
+        require(!ok, "a stranger resumed the market");
+        require(splitEscrow.paused(), "the market resumed for a stranger");
+    }
+
+    // The renter owns the whole dispute window. Sharing its final second with
+    // finalize turned a last-second dispute into an ordering race.
+    function testDisputeWinsTheFinalSecondOfTheWindow() public {
+        uint256 leaseId = _createLease(60);
+        VM.warp(block.timestamp + 1);
+        escrow.startAccess(leaseId);
+        VM.warp(block.timestamp + 60);
+        escrow.closeAccess(leaseId);
+        _propose(escrow, leaseId, 60, keccak256("receipt"));
+
+        VM.warp(escrow.getLease(leaseId).proposedAt + escrow.DISPUTE_WINDOW());
+        (bool finalizedEarly,) =
+            address(escrow).call(abi.encodeCall(escrow.finalize, (leaseId)));
+        require(!finalizedEarly, "finalize landed on the last second of the window");
+
+        escrow.dispute(leaseId);
+        require(
+            escrow.getLease(leaseId).status == LeaseEscrowV1.LeaseStatus.Disputed,
+            "the renter lost the last second of its own window"
+        );
+    }
+
 
     function _registerNode() private {
         bytes32 metadataHash = keccak256("offer");

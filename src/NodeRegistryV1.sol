@@ -9,6 +9,7 @@ contract NodeRegistryV1 {
 
     uint256 public constant MIN_BOND = 1_000_000;
     uint256 public constant DAY = 24 hours;
+    uint64 public constant BOND_FREEZE_WINDOW = 7 days;
     uint256 private constant SECP256K1N_DIV_2 =
         0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
     bytes32 public constant DEVICE_BINDING_TYPEHASH = keccak256(
@@ -35,10 +36,13 @@ contract NodeRegistryV1 {
         uint128 ratePerSecond;
         uint128 bond;
         uint64 activeLeaseId;
+        uint64 frozenUntil;
         NodeStatus status;
     }
 
     error AlreadyRegistered();
+    error BondFrozen();
+    error BondNotFrozen();
     error InvalidAddress();
     error InvalidNode();
     error InvalidRate();
@@ -47,6 +51,7 @@ contract NodeRegistryV1 {
     error InsufficientBond(uint256 required, uint256 available);
     error LeaseActive();
     error NotEscrow();
+    error NotGuardian();
     error NotOperator();
     error NotOwner();
     error Reentrancy();
@@ -62,25 +67,30 @@ contract NodeRegistryV1 {
     event NodeWithdrawn(bytes32 indexed nodeId, uint256 amount, uint256 totalBond);
     event NodeStatusChanged(bytes32 indexed nodeId, NodeStatus status);
     event NodeSlashed(bytes32 indexed nodeId, uint256 amount, bytes32 evidenceHash);
-    event EscrowSet(address indexed escrow);
+    event BondFreezeStarted(bytes32 indexed nodeId, uint64 frozenUntil, bytes32 evidenceHash);
+    event BondFreezeCleared(bytes32 indexed nodeId);
+    event EscrowSet(address indexed escrow, bool authorized);
+    event GuardianSet(address indexed guardian);
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
     event TreasurySet(address indexed treasury);
 
     IERC20 public immutable usd;
     address public owner;
-    address public escrow;
     address public treasury;
+    address public guardian;
     uint256 private unlocked = 1;
+    mapping(address escrow => bool authorized) public escrows;
     mapping(bytes32 nodeId => Node node) private nodes;
     mapping(address operator => uint256 nonce) public enrollmentNonces;
 
-    constructor(IERC20 usd_, address treasury_) {
-        if (address(usd_) == address(0) || treasury_ == address(0)) {
+    constructor(IERC20 usd_, address treasury_, address guardian_) {
+        if (address(usd_) == address(0) || treasury_ == address(0) || guardian_ == address(0)) {
             revert InvalidAddress();
         }
         usd = usd_;
         owner = msg.sender;
         treasury = treasury_;
+        guardian = guardian_;
     }
 
     modifier onlyOwner() {
@@ -89,7 +99,12 @@ contract NodeRegistryV1 {
     }
 
     modifier onlyEscrow() {
-        if (msg.sender != escrow) revert NotEscrow();
+        if (!escrows[msg.sender]) revert NotEscrow();
+        _;
+    }
+
+    modifier onlyGuardian() {
+        if (msg.sender != guardian) revert NotGuardian();
         _;
     }
 
@@ -100,14 +115,18 @@ contract NodeRegistryV1 {
         unlocked = 1;
     }
 
-    function setEscrow(address escrow_) external onlyOwner {
-        if (escrow_ == address(0) || escrow != address(0)) revert InvalidAddress();
-        escrow = escrow_;
-        emit EscrowSet(escrow_);
+    // Several escrows may hold reservations at once so a replacement can take new leases while
+    // the outgoing one drains the leases it already holds.
+    function setEscrow(address escrow_, bool authorized) external onlyOwner {
+        if (escrow_ == address(0)) revert InvalidAddress();
+        escrows[escrow_] = authorized;
+        emit EscrowSet(escrow_, authorized);
     }
 
+    // Ownership can only move to a contract, so the delay cannot be dropped by handing the
+    // registry to a plain key.
     function transferOwnership(address owner_) external onlyOwner {
-        if (owner_ == address(0)) revert InvalidAddress();
+        if (owner_.code.length == 0) revert InvalidAddress();
         address previousOwner = owner;
         owner = owner_;
         emit OwnershipTransferred(previousOwner, owner_);
@@ -117,6 +136,12 @@ contract NodeRegistryV1 {
         if (treasury_ == address(0)) revert InvalidAddress();
         treasury = treasury_;
         emit TreasurySet(treasury_);
+    }
+
+    function setGuardian(address guardian_) external onlyOwner {
+        if (guardian_ == address(0)) revert InvalidAddress();
+        guardian = guardian_;
+        emit GuardianSet(guardian_);
     }
 
     function register(
@@ -169,6 +194,7 @@ contract NodeRegistryV1 {
             // forge-lint: disable-next-line(unsafe-typecast)
             bond: uint128(required),
             activeLeaseId: 0,
+            frozenUntil: 0,
             status: NodeStatus.Active
         });
         usd.pull(msg.sender, required);
@@ -196,6 +222,7 @@ contract NodeRegistryV1 {
     function withdrawBond(bytes32 nodeId, uint128 amount) external nonReentrant {
         Node storage node = _operatorNode(nodeId);
         if (node.activeLeaseId != 0) revert LeaseActive();
+        if (block.timestamp < node.frozenUntil) revert BondFrozen();
         if (amount == 0 || amount > node.bond) revert InvalidNode();
         uint256 remaining = node.bond - amount;
         if (node.status != NodeStatus.Retired) {
@@ -220,12 +247,31 @@ contract NodeRegistryV1 {
         emit NodeStatusChanged(nodeId, node.status);
     }
 
+    // A freeze is the only thing that stops the operator withdrawing during the notice period a
+    // scheduled slash necessarily gives them, so slashing an unfrozen bond is never enforceable.
+    function freezeBond(bytes32 nodeId, bytes32 evidenceHash) external onlyGuardian {
+        Node storage node = _node(nodeId);
+        if (evidenceHash == bytes32(0)) revert InvalidNode();
+        if (block.timestamp < node.frozenUntil) revert BondFrozen();
+        uint64 frozenUntil = uint64(block.timestamp) + BOND_FREEZE_WINDOW;
+        node.frozenUntil = frozenUntil;
+        emit BondFreezeStarted(nodeId, frozenUntil, evidenceHash);
+    }
+
+    function releaseBond(bytes32 nodeId) external {
+        if (msg.sender != guardian && msg.sender != owner) revert NotGuardian();
+        Node storage node = _node(nodeId);
+        node.frozenUntil = 0;
+        emit BondFreezeCleared(nodeId);
+    }
+
     function slash(bytes32 nodeId, uint128 amount, bytes32 evidenceHash)
         external
         onlyOwner
         nonReentrant
     {
         Node storage node = _node(nodeId);
+        if (block.timestamp >= node.frozenUntil) revert BondNotFrozen();
         if (amount == 0 || amount > node.bond || evidenceHash == bytes32(0)) revert InvalidNode();
         node.bond -= amount;
         if (node.bond < requiredBond(node.ratePerSecond)) {
@@ -243,6 +289,7 @@ contract NodeRegistryV1 {
             return;
         }
         if (node.status != NodeStatus.Active || node.activeLeaseId != 0) revert LeaseActive();
+        if (block.timestamp < node.frozenUntil) revert BondFrozen();
         _requireBond(node.ratePerSecond, node.bond);
         node.activeLeaseId = leaseId;
     }
@@ -254,7 +301,7 @@ contract NodeRegistryV1 {
     function isSchedulable(bytes32 nodeId) external view returns (bool) {
         Node storage node = nodes[nodeId];
         return node.status == NodeStatus.Active && node.activeLeaseId == 0
-            && node.bond >= requiredBond(node.ratePerSecond);
+            && block.timestamp >= node.frozenUntil && node.bond >= requiredBond(node.ratePerSecond);
     }
 
     function requiredBond(uint128) public pure returns (uint256) {

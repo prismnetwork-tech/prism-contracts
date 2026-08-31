@@ -24,14 +24,40 @@ funded public use.
 
 - Maximum escrow of 50 USDG per lease.
 - Maximum duration of six hours.
-- Maximum 25 concurrent leases.
+- Maximum 250 concurrent leases.
 - One active lease per node.
 - Ten-minute provisioning timeout.
-- Twenty-four-hour settlement dispute window.
+- Five-minute settlement dispute window.
 - Ten-percent protocol fee and ninety-percent supplier payment.
 
-`NodeRegistryV1` requires a bond equal to the greater of 100 USDG or 24 hours
-at the advertised gross rate.
+Every lease reaches a terminal state without an administrator. An access window
+that outlives its duration can be closed by anyone. A settlement the attestor
+never signs refunds the renter in full after 24 hours. A dispute the resolver
+never answers settles on the contested proposal after three days.
+
+`NodeRegistryV1` requires a flat bond of 1 USDG per node, independent of the
+advertised rate.
+
+## Administration
+
+Routine configuration is reachable only through `AdminTimelockV1`: the gateway,
+the attestor, the treasury, the dispute resolver, the emergency address, the
+authorized escrow contracts and resuming the market. Each call is published in
+full when it is scheduled, waits 48 hours, and then has a 14-day window in
+which the administrator may execute it. After that window it expires and has to
+be scheduled again.
+
+Two levers stay immediate, and neither can move money. A halt stops new leases,
+lapses after seven days and cannot touch a lease that is already funded. A bond
+freeze stops one node selling and holds its bond in place for the notice period
+that a slash requires, which is what makes slashing enforceable. Slashing
+itself remains a delayed action and fails if the freeze has lapsed.
+
+The addresses behind every role can be replaced through the timelock, including
+the timelock's own administrator and the set of escrow contracts the registry
+recognizes, so a compromised key can be removed and a replacement escrow can be
+phased in without retiring the registry. Losing the administrator Safe outright leaves no
+recovery path.
 
 ## Test
 
@@ -46,11 +72,14 @@ invariants, Slither when Docker is available, and repository hygiene checks.
 
 ## Deploy
 
-The mainnet script pins the canonical Robinhood Chain USDG address and refuses
-deployment if bytecode or six-decimal metadata is absent. It requires separate
-Safe, gateway, attestor and treasury addresses.
+The deployment script pins the canonical Robinhood Chain USDG address and
+refuses deployment if bytecode or six-decimal metadata is absent. It requires
+the operator to name the intended chain, requires six separate role addresses,
+and reads the finished topology back before it will broadcast.
 
-Read [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) before running a deployment.
+Read [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) before running a deployment and
+[`docs/v2-migration.md`](docs/v2-migration.md) for the operator runbook: key
+custody, verification, the timelock procedure, migration and rollback.
 Deployment addresses and bytecode hashes belong in a signed release manifest;
 they must not be inferred from local broadcast output.
 

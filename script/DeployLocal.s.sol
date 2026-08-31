@@ -97,7 +97,7 @@ contract DeployLocal {
         address deployer = VM.addr(deployerKey);
         VM.startBroadcast(deployerKey);
         usd = new LocalUsd();
-        registry = new NodeRegistryV1(usd, deployer);
+        registry = new NodeRegistryV1(usd, deployer, deployer);
         escrow = new LeaseEscrowV1(
             usd,
             registry,
@@ -108,7 +108,7 @@ contract DeployLocal {
             deployer,
             deployer
         );
-        registry.setEscrow(address(escrow));
+        registry.setEscrow(address(escrow), true);
         escrow.unpause();
         usd.mint(VM.addr(providerKey), 200_000_000);
         usd.mint(deployer, 50_000_000);
